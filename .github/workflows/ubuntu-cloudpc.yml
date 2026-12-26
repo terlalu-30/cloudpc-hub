@@ -1,0 +1,133 @@
+name: CloudPC Ubuntu Remote Desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_id:
+        description: 'Unique session ID from CloudPC Hub'
+        required: true
+        type: string
+      rdp_user:
+        description: 'RDP username'
+        required: true
+        default: 'cloudpc'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  cloudpc-ubuntu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Validate secrets
+        run: |
+          if [ -z "${{ secrets.TAILSCALE_AUTHKEY }}" ]; then
+            echo "::error::TAILSCALE_AUTHKEY secret is not configured in GitHub repository secrets."
+            exit 1
+          fi
+
+      - name: Install XFCE, XRDP, SSH, and utilities
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            xfce4 \
+            xfce4-goodies \
+            xrdp \
+            dbus-x11 \
+            openssh-server \
+            curl \
+            jq \
+            openssl \
+            firefox \
+            git
+
+      - name: Configure XRDP & Desktop Session
+        run: |
+          sudo adduser xrdp ssl-cert || true
+          echo "xfce4-session" | sudo tee /etc/skel/.xsession > /dev/null
+          sudo sed -i 's/max_bpp=32/max_bpp=24/g' /etc/xrdp/xrdp.ini
+          sudo sed -i 's/xserverbpp=24/xserverbpp=24/g' /etc/xrdp/xrdp.ini
+          sudo systemctl enable xrdp
+          sudo systemctl restart xrdp
+
+      - name: Create CloudPC User with Random Password
+        id: creds
+        run: |
+          USER_NAME="${{ inputs.rdp_user }}"
+          USER_NAME=$(echo "$USER_NAME" | tr -cd 'a-zA-Z0-9_-')
+          [ -z "$USER_NAME" ] && USER_NAME="cloudpc"
+
+          RAND_PASS=$(openssl rand -base64 16 | tr -d '/+=' | cut -c1-16)
+          echo "::add-mask::$RAND_PASS"
+
+          if ! id "$USER_NAME" &>/dev/null; then
+            sudo useradd -m -s /bin/bash "$USER_NAME"
+          fi
+          echo "${USER_NAME}:${RAND_PASS}" | sudo chpasswd
+          sudo usermod -aG sudo "$USER_NAME"
+          echo "xfce4-session" | sudo tee "/home/${USER_NAME}/.xsession" > /dev/null
+          sudo chown "${USER_NAME}:${USER_NAME}" "/home/${USER_NAME}/.xsession"
+
+          echo "rdp_user=${USER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "rdp_pass=${RAND_PASS}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Private Tailscale Tunnel
+        id: tailscale
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh
+          TS_HOSTNAME="cloudpc-${{ github.run_id }}"
+          sudo tailscale up \
+            --authkey="${{ secrets.TAILSCALE_AUTHKEY }}" \
+            --hostname="${TS_HOSTNAME}" \
+            --accept-routes=false \
+            --ssh
+          sleep 3
+          TS_IP=$(tailscale ip -4 | head -n 1)
+          echo "ts_ip=${TS_IP}" >> "$GITHUB_OUTPUT"
+          echo "ts_hostname=${TS_HOSTNAME}" >> "$GITHUB_OUTPUT"
+          echo "Tailscale connected as ${TS_HOSTNAME} (${TS_IP})"
+
+      - name: Upload Encrypted Connection Artifact
+        env:
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET || 'default-change-me' }}
+        run: |
+          cat <<JSONEOF > session-info.json
+          {
+            "sessionId": "${{ inputs.session_id }}",
+            "runId": "${{ github.run_id }}",
+            "host": "${{ steps.tailscale.outputs.ts_ip }}",
+            "hostname": "${{ steps.tailscale.outputs.ts_hostname }}",
+            "port": 3389,
+            "username": "${{ steps.creds.outputs.rdp_user }}",
+            "password": "${{ steps.creds.outputs.rdp_pass }}",
+            "protocol": "RDP over Tailscale",
+            "createdAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          }
+          JSONEOF
+          openssl enc -aes-256-cbc -pbkdf2 -salt \
+            -in session-info.json \
+            -out session-info.enc \
+            -pass pass:"$SESSION_SECRET"
+          rm -f session-info.json
+
+      - name: Publish Session Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudpc-session-${{ inputs.session_id }}
+          path: session-info.enc
+          retention-days: 1
+
+      - name: Keep CloudPC Runner Alive
+        run: |
+          echo "CloudPC Ubuntu is now RUNNING. Connect via RDP to ${{ steps.tailscale.outputs.ts_ip }}:3389 over Tailscale."
+          while true; do
+            sleep 30
+            if ! pgrep -x xrdp >/dev/null; then
+              sudo systemctl restart xrdp
+            fi
+          done
