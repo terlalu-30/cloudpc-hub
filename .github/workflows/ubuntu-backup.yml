@@ -1,0 +1,41 @@
+
+name: CloudPC Ubuntu Backup
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  coding:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Show Ubuntu environment
+        run: |
+          echo "CloudPC Hub Ubuntu Runner"
+          whoami
+          uname -a
+          df -h
+          free -h
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check project
+        run: |
+          node --version
+          npm --version
+          if [ -f package.json ]; then
+            npm install
+            npm run build
+          else
+            echo "No package.json found yet"
+          fi
