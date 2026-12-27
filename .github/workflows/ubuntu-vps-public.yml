@@ -1,0 +1,79 @@
+name: Ubuntu VPS Public (SSH Termius)
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_id:
+        description: "Session ID"
+        required: true
+        default: "vps1"
+      rdp_user:
+        description: "Username tambahan"
+        required: false
+        default: "cloudpc"
+      tg_chat_id:
+        description: "Telegram Chat ID"
+        required: false
+        default: ""
+      tg_bot_token:
+        description: "Telegram Bot Token"
+        required: false
+        default: ""
+
+jobs:
+  vps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Setup SSH, Hostname & Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tmate openssh-server curl wget git nano htop tmux
+
+          # Ubah hostname jadi root@mukhlisganteng
+          sudo hostnamectl set-hostname mukhlisganteng
+          echo "127.0.0.1 mukhlisganteng" | sudo tee -a /etc/hosts
+
+          # Aktifkan root login dengan password
+          echo "root:cloudpc123" | sudo chpasswd
+          sudo sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+          sudo sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+          sudo systemctl restart ssh || sudo service ssh restart
+
+      - name: Start Public SSH Tunnel & Send to Telegram
+        run: |
+          tmate -S /tmp/tmate.sock new-session -d
+          tmate -S /tmp/tmate.sock wait tmate-ready
+
+          SSH_CMD=$(tmate -S /tmp/tmate.sock display -p '#{tmate_ssh}')
+          WEB_URL=$(tmate -S /tmp/tmate.sock display -p '#{tmate_web}')
+
+          # Pecah user & host dari "ssh user@host"
+          CLEAN=$(echo "$SSH_CMD" | awk '{print $2}')
+          TMATE_USER=$(echo "$CLEAN" | cut -d'@' -f1)
+          TMATE_HOST=$(echo "$CLEAN" | cut -d'@' -f2)
+
+          {
+            echo "## 🚀 VPS Publik Aktif (\`${{ inputs.session_id }}\`)"
+            echo "- **Hostname:** \`mukhlisganteng\`"
+            echo "- **Host:** \`$TMATE_HOST\`"
+            echo "- **Port:** \`22\`"
+            echo "- **Username:** \`$TMATE_USER\`"
+            echo "- **Password:** \`(kosong)\`"
+            echo "- **SSH:** \`$SSH_CMD\`"
+            echo "- **Web:** $WEB_URL"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Kirim langsung ke Telegram jika chat_id & bot_token dikirim
+          if [ -n "${{ inputs.tg_chat_id }}" ] && [ -n "${{ inputs.tg_bot_token }}" ]; then
+            MSG="🚀 *VPS Publik Siap!*\n\n• *Session:* \`${{ inputs.session_id }}\`\n• *Hostname:* \`mukhlisganteng\`\n• *Host:* \`$TMATE_HOST\`\n• *Port:* \`22\`\n• *Username:* \`$TMATE_USER\`\n• *Password:* _(kosong)_\n\n*SSH Command:*\n\`$SSH_CMD\`\n\n*Web Console:*\n$WEB_URL"
+            curl -s -X POST "https://api.telegram.org/bot${{ inputs.tg_bot_token }}/sendMessage" \
+              -d "chat_id=${{ inputs.tg_chat_id }}" \
+              -d "parse_mode=Markdown" \
+              -d "disable_web_page_preview=true" \
+              --data-urlencode "text=$(printf '%b' "$MSG")" > /dev/null
+          fi
+
+          # Tahan runner hidup maksimal 6 jam
+          sleep 21600
